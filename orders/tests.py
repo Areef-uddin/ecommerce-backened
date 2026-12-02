@@ -430,3 +430,68 @@ class CourierTrackingSystemTestCase(TestCase):
                 self.assertEqual(retry.status_code, status.HTTP_200_OK)
                 self.assertEqual(retry.data['id'], first.data['id'])
                 gateway.order.fetch.assert_called_once_with(body['razorpay_order_id'])
+
+    def test_cancel_paid_razorpay_order_sets_payment_status_refunded(self):
+        order = Order.objects.create(
+            user=self.customer1,
+            customer_name='Customer One',
+            phone='9999999991',
+            delivery_address='Address 1',
+            payment_method='Razorpay',
+            payment_status='Paid',
+            payment_reference='pay_cancel_test',
+            order_status='Order Placed',
+            item_total=300,
+            total_amount=300,
+        )
+        self.client.force_authenticate(user=self.customer1)
+        with override_settings(RAZORPAY_KEY_ID='rzp_test_key', RAZORPAY_KEY_SECRET='test-secret'):
+            with patch('orders.views.razorpay.Client') as client_factory:
+                gateway = client_factory.return_value
+                gateway.payment.refund.return_value = {'id': 'rfnd_cancel_test', 'status': 'processed'}
+                res = self.client.post(f'/api/orders/orders/{order.id}/cancel/')
+                self.assertEqual(res.status_code, status.HTTP_200_OK)
+                self.assertEqual(res.data['order_status'], 'Cancelled')
+                self.assertEqual(res.data['payment_status'], 'Refunded')
+
+    def test_non_razorpay_online_return_supports_manual_refund_confirmation(self):
+        category = Category.objects.create(name='UPI Return', slug='upi-return')
+        product = Product.objects.create(
+            name='UPI return item', slug='upi-return-item', category=category,
+            description='UPI return test item', price=200,
+        )
+        order = Order.objects.create(
+            user=self.customer1,
+            customer_name='Customer One',
+            phone='9999999991',
+            delivery_address='Address 1',
+            payment_method='UPI',
+            payment_status='Paid',
+            order_status='Delivered',
+            item_total=200,
+            total_amount=200,
+        )
+        item = OrderItem.objects.create(
+            order=order, product=product, product_name=product.name, price=200, quantity=1,
+        )
+        self.client.force_authenticate(user=self.customer1)
+        created = self.client.post('/api/orders/returns/', {
+            'order_id': order.id,
+            'order_item_id': item.id,
+            'reason': 'Quality not as expected',
+            'pickup_type': 'Drop at Store',
+        }, format='json')
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+        return_id = created.data['id']
+
+        self.client.force_authenticate(user=self.admin_user)
+        self.client.post(f'/api/orders/returns/{return_id}/update_status/', {'status': 'Pickup Received'}, format='json')
+        refunded = self.client.post(
+            f'/api/orders/returns/{return_id}/update_status/',
+            {'status': 'Refund Processed', 'manual_refund_confirmed': True},
+            format='json',
+        )
+        self.assertEqual(refunded.status_code, status.HTTP_200_OK)
+        self.assertEqual(refunded.data['status'], 'Refund Processed')
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, 'Refunded')

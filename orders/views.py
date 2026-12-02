@@ -645,7 +645,7 @@ class OrderViewSet(viewsets.ModelViewSet):
                         'notes': {'order_id': str(order.id), 'reason': 'Customer Order Cancellation'},
                     })
                     if refund.get('status') == 'processed':
-                        order.payment_status = 'Refund Processed'
+                        order.payment_status = 'Refunded'
                 except Exception as rz_err:
                     print(f"[Razorpay Cancellation Refund Notice]: {rz_err}")
         else:
@@ -905,7 +905,11 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
 
         order = return_request.order
         recorded_status = new_status
-        if new_status == 'Refund Processed' and order.payment_method == 'Razorpay':
+        is_razorpay_order = (
+            order.payment_method == 'Razorpay'
+            or (bool(order.payment_reference) and str(order.payment_reference).startswith('pay_'))
+        )
+        if new_status == 'Refund Processed' and is_razorpay_order:
             try:
                 client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
                 if return_request.status == 'Pickup Received':
@@ -932,16 +936,14 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
             except Exception as e:
                 print(f"[Razorpay Refund Error]: {e}")
                 return Response({'detail': 'Razorpay could not verify or process the refund. The request remains open.'}, status=status.HTTP_502_BAD_GATEWAY)
-        elif new_status == 'Refund Processed' and order.payment_method in ['Cash on Delivery', 'COD']:
+        elif new_status == 'Refund Processed':
             if return_request.status != 'Pickup Received':
                 return Response({'detail': 'Confirm receipt of the returned item before confirming the refund.'}, status=status.HTTP_400_BAD_REQUEST)
             if request.data.get('manual_refund_confirmed') is not True:
                 return Response(
-                    {'detail': 'Transfer the COD refund manually, then confirm manual_refund_confirmed.'},
+                    {'detail': 'Transfer the refund manually, then confirm manual_refund_confirmed.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-        elif new_status == 'Refund Processed':
-            return Response({'detail': 'This payment method cannot be refunded automatically. Contact support.'}, status=status.HTTP_400_BAD_REQUEST)
 
         return_request.status = recorded_status
         return_request.save(update_fields=['status', 'gateway_refund_id'])
@@ -972,6 +974,10 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
                 (r.refund_amount for r in order.returns.filter(status='Refund Processed')),
                 Decimal('0.00'),
             )
-            order.payment_status = 'Refunded' if refunded >= (order.item_total - order.discount_amount) else 'Partially Refunded'
+            net_paid = max(Decimal('0.00'), order.item_total - order.discount_amount)
+            all_items_refunded = not order.items.exclude(
+                return_requests__status='Refund Processed'
+            ).exists()
+            order.payment_status = 'Refunded' if (all_items_refunded or refunded >= net_paid) else 'Partially Refunded'
             order.save(update_fields=['payment_status', 'updated_at'])
         return Response(self.get_serializer(return_request).data)
