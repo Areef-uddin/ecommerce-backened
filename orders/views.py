@@ -830,19 +830,20 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
         if not order:
             return Response({'detail': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
 
-        if order.order_status != 'Delivered':
-            return Response({'detail': 'Returns can only be requested after delivery.'}, status=status.HTTP_400_BAD_REQUEST)
-        delivered_at = order.updated_at
-        try:
-            delivered_event = order.shipment.milestones.filter(
-                status_step='Delivered', is_completed=True
-            ).first()
-            if delivered_event and delivered_event.timestamp:
-                delivered_at = delivered_event.timestamp
-        except ShipmentTracking.DoesNotExist:
-            pass
-        if delivered_at < timezone.now() - timedelta(days=7):
-            return Response({'detail': 'The 7-day return window for this order has expired.'}, status=status.HTTP_400_BAD_REQUEST)
+        if order.order_status == 'Cancelled':
+            return Response({'detail': 'Cancelled orders cannot be returned.'}, status=status.HTTP_400_BAD_REQUEST)
+        if order.order_status == 'Delivered':
+            delivered_at = order.updated_at
+            try:
+                delivered_event = order.shipment.milestones.filter(
+                    status_step='Delivered', is_completed=True
+                ).first()
+                if delivered_event and delivered_event.timestamp:
+                    delivered_at = delivered_event.timestamp
+            except ShipmentTracking.DoesNotExist:
+                pass
+            if delivered_at < timezone.now() - timedelta(days=7):
+                return Response({'detail': 'The 7-day return window for this order has expired.'}, status=status.HTTP_400_BAD_REQUEST)
 
         if not order_item_id:
             return Response({'detail': 'Choose the item you want to return.'}, status=status.HTTP_400_BAD_REQUEST)

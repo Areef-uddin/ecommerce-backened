@@ -100,7 +100,11 @@ class OrderSerializer(serializers.ModelSerializer):
         return delivered_at + timedelta(days=7)
 
     def get_return_eligible(self, obj):
-        return obj.order_status == 'Delivered' and self._return_deadline(obj) >= timezone.now()
+        if obj.order_status == 'Cancelled':
+            return False
+        if obj.order_status == 'Delivered':
+            return self._return_deadline(obj) >= timezone.now()
+        return True
 
     def get_return_window_ends_at(self, obj):
         if obj.order_status != 'Delivered':
