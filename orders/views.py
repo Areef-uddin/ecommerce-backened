@@ -820,7 +820,15 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
         order_id = request.data.get('order_id')
         order_item_id = request.data.get('order_item_id')
         reason = request.data.get('reason', 'Size does not fit')
+        issue_description = str(request.data.get('issue_description', '') or '').strip()[:500]
+        resolution_type = str(request.data.get('resolution_type', 'Refund') or 'Refund').strip()
+        if resolution_type not in ['Refund', 'Replacement', 'Exchange', 'Store Credit']:
+            resolution_type = 'Refund'
+        refund_method = str(request.data.get('refund_method', 'Original Payment Method') or 'Original Payment Method').strip()[:50]
+        refund_account_details = str(request.data.get('refund_account_details', '') or '').strip()[:255]
         pickup_type = request.data.get('pickup_type', 'Pickup')
+        pickup_date = str(request.data.get('pickup_date', '') or '').strip()[:50]
+        pickup_time_slot = str(request.data.get('pickup_time_slot', '') or '').strip()[:50]
         if pickup_type not in ['Pickup', 'Drop at Store', 'Drop']:
             return Response({'detail': 'Choose Pickup or Drop at Store.'}, status=status.HTTP_400_BAD_REQUEST)
         if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 200:
@@ -851,7 +859,7 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
         if not order_item:
             return Response({'detail': 'Order item not found'}, status=status.HTTP_404_NOT_FOUND)
 
-        if order_item.return_requests.exclude(status='Rejected').exists():
+        if order_item.return_requests.exclude(status__in=['Rejected', 'Cancelled']).exists():
             return Response({'detail': 'A return has already been requested for this item.'}, status=status.HTTP_409_CONFLICT)
 
         item_subtotal = order_item.price * order_item.quantity
@@ -865,7 +873,13 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
             order=order,
             order_item=order_item,
             reason=reason.strip(),
+            issue_description=issue_description,
+            resolution_type=resolution_type,
+            refund_method=refund_method,
+            refund_account_details=refund_account_details,
             pickup_type=pickup_type,
+            pickup_date=pickup_date,
+            pickup_time_slot=pickup_time_slot,
             status='Initiated',
             refund_amount=refund_amount
         )
@@ -894,7 +908,7 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
         allowed = ['Pickup Scheduled', 'Pickup Received', 'Refund Processed', 'Rejected']
         if new_status not in allowed:
             return Response({'detail': f"Choose one of: {', '.join(allowed)}."}, status=status.HTTP_400_BAD_REQUEST)
-        if return_request.status in ['Refund Processed', 'Rejected']:
+        if return_request.status in ['Refund Processed', 'Rejected', 'Cancelled']:
             return Response({'detail': 'This return request is already closed.'}, status=status.HTTP_409_CONFLICT)
         if new_status == 'Pickup Scheduled' and return_request.status != 'Initiated':
             return Response({'detail': 'Pickup can only be scheduled for a newly initiated return.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -981,4 +995,34 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
             ).exists()
             order.payment_status = 'Refunded' if (all_items_refunded or refunded >= net_paid) else 'Partially Refunded'
             order.save(update_fields=['payment_status', 'updated_at'])
+        return Response(self.get_serializer(return_request).data)
+
+    @action(detail=True, methods=['post'])
+    @transaction.atomic
+    def cancel_return(self, request, pk=None):
+        return_request = self.get_queryset().select_for_update().filter(pk=pk).first()
+        if return_request is None:
+            return Response({'detail': 'Return request not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if not request.user.is_staff and return_request.order.user != request.user:
+            return Response({'detail': 'Not allowed.'}, status=status.HTTP_403_FORBIDDEN)
+        if return_request.status not in ['Initiated', 'Pickup Scheduled']:
+            return Response(
+                {'detail': f'Cannot cancel a return request in {return_request.status} status.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return_request.status = 'Cancelled'
+        return_request.save(update_fields=['status'])
+        ReturnTimeline.objects.create(
+            return_request=return_request,
+            status='Cancelled',
+            note='Return request cancelled by customer.',
+        )
+        Notification.objects.create(
+            user=return_request.order.user,
+            title='Return request cancelled',
+            message=f'Return request for {return_request.order_item.product_name} has been cancelled.',
+            category='orders',
+            icon='x-circle',
+        )
         return Response(self.get_serializer(return_request).data)

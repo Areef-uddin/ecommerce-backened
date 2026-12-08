@@ -76,8 +76,14 @@ class ReturnRequestSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ReturnRequest
-        fields = ('id', 'order', 'order_number', 'customer_name', 'payment_method', 'order_item', 'product_name', 'reason', 'pickup_type', 'status', 'refund_amount', 'created_at', 'timeline')
-        read_only_fields = ('id', 'created_at', 'status', 'refund_amount')
+        fields = (
+            'id', 'order', 'order_number', 'customer_name', 'payment_method',
+            'order_item', 'product_name', 'reason', 'issue_description',
+            'resolution_type', 'refund_method', 'refund_account_details',
+            'pickup_type', 'pickup_date', 'pickup_time_slot', 'status',
+            'refund_amount', 'gateway_refund_id', 'created_at', 'timeline',
+        )
+        read_only_fields = ('id', 'created_at', 'status', 'refund_amount', 'gateway_refund_id')
 
 
 class OrderSerializer(serializers.ModelSerializer):

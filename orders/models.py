@@ -153,12 +153,26 @@ class ReturnRequest(models.Model):
         ('Refund Pending', 'Refund Pending'),
         ('Refund Processed', 'Refund Processed'),
         ('Rejected', 'Rejected'),
+        ('Cancelled', 'Cancelled'),
+    )
+
+    RESOLUTION_CHOICES = (
+        ('Refund', 'Refund'),
+        ('Replacement', 'Replacement'),
+        ('Exchange', 'Exchange'),
+        ('Store Credit', 'Store Credit'),
     )
 
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name='returns')
     order_item = models.ForeignKey(OrderItem, on_delete=models.CASCADE, related_name='return_requests')
     reason = models.CharField(max_length=200)
+    issue_description = models.TextField(blank=True, default='')
+    resolution_type = models.CharField(max_length=30, choices=RESOLUTION_CHOICES, default='Refund')
+    refund_method = models.CharField(max_length=50, blank=True, default='Original Payment Method')
+    refund_account_details = models.CharField(max_length=255, blank=True, default='')
     pickup_type = models.CharField(max_length=20, default='Pickup')  # Pickup or Drop
+    pickup_date = models.CharField(max_length=50, blank=True, default='')
+    pickup_time_slot = models.CharField(max_length=50, blank=True, default='')
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='Initiated')
     refund_amount = models.DecimalField(max_digits=10, decimal_places=2)
     gateway_refund_id = models.CharField(max_length=100, blank=True)

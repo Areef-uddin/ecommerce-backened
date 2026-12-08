@@ -495,3 +495,57 @@ class CourierTrackingSystemTestCase(TestCase):
         self.assertEqual(refunded.data['status'], 'Refund Processed')
         order.refresh_from_db()
         self.assertEqual(order.payment_status, 'Refunded')
+
+    def test_return_with_resolution_schedule_and_customer_cancel_return(self):
+        category = Category.objects.create(name='Exchange Test', slug='exchange-test')
+        product = Product.objects.create(
+            name='Sneakers', slug='sneakers-test', category=category,
+            description='Sneakers test', price=1999,
+        )
+        order = Order.objects.create(
+            user=self.customer1,
+            customer_name='Customer One',
+            phone='9999999991',
+            delivery_address='Address 1',
+            payment_method='Cash on Delivery',
+            payment_status='Pending',
+            order_status='Delivered',
+            item_total=1999,
+            total_amount=1999,
+        )
+        item = OrderItem.objects.create(
+            order=order, product=product, product_name=product.name, price=1999, quantity=1,
+        )
+        self.client.force_authenticate(user=self.customer1)
+        created = self.client.post('/api/orders/returns/', {
+            'order_id': order.id,
+            'order_item_id': item.id,
+            'reason': 'Damaged product',
+            'issue_description': 'Box was torn',
+            'resolution_type': 'Refund',
+            'refund_method': 'UPI',
+            'refund_account_details': 'areef@upi',
+            'pickup_type': 'Pickup',
+            'pickup_date': 'Tue, 09 Dec 2026',
+            'pickup_time_slot': '10:00 AM - 1:00 PM',
+        }, format='json')
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(created.data['resolution_type'], 'Refund')
+        self.assertEqual(created.data['refund_method'], 'UPI')
+        self.assertEqual(created.data['refund_account_details'], 'areef@upi')
+        self.assertEqual(created.data['pickup_date'], 'Tue, 09 Dec 2026')
+        return_id = created.data['id']
+
+        cancelled = self.client.post(f'/api/orders/returns/{return_id}/cancel_return/')
+        self.assertEqual(cancelled.status_code, status.HTTP_200_OK)
+        self.assertEqual(cancelled.data['status'], 'Cancelled')
+
+        recreated = self.client.post('/api/orders/returns/', {
+            'order_id': order.id,
+            'order_item_id': item.id,
+            'reason': 'Size / Fit issue',
+            'resolution_type': 'Exchange',
+            'pickup_type': 'Drop at Store',
+        }, format='json')
+        self.assertEqual(recreated.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(recreated.data['resolution_type'], 'Exchange')
