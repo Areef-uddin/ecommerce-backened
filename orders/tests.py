@@ -549,3 +549,11 @@ class CourierTrackingSystemTestCase(TestCase):
         }, format='json')
         self.assertEqual(recreated.status_code, status.HTTP_201_CREATED)
         self.assertEqual(recreated.data['resolution_type'], 'Exchange')
+
+    def test_order_invoice_download_with_query_token(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = str(AccessToken.for_user(self.customer1))
+        res = self.client.get(f'/api/orders/orders/{self.order1.id}/invoice/?token={token}&download=1')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertIn('attachment;', res['Content-Disposition'])
+        self.assertIn(self.order1.order_number, res.content.decode('utf-8'))

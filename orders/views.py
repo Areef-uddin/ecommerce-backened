@@ -806,6 +806,117 @@ class OrderViewSet(viewsets.ModelViewSet):
             'tracking': provider.get_tracking_info(shipment.tracking_number)
         })
 
+    @action(detail=True, methods=['get'], permission_classes=[permissions.AllowAny])
+    def invoice(self, request, pk=None):
+        """
+        Generate a downloadable/printable HTML invoice for an order.
+        Supports Bearer auth or ?token=<jwt> for direct browser downloads.
+        """
+        from django.http import HttpResponse
+        from django.utils.html import escape
+        from rest_framework_simplejwt.authentication import JWTAuthentication
+
+        user = request.user if getattr(request.user, 'is_authenticated', False) else None
+        if user is None:
+            token_str = request.query_params.get('token', '').strip()
+            if token_str:
+                try:
+                    jwt_auth = JWTAuthentication()
+                    validated = jwt_auth.get_validated_token(token_str)
+                    user = jwt_auth.get_user(validated)
+                except Exception:
+                    user = None
+        if user is None:
+            return Response({'detail': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        order = Order.objects.prefetch_related('items', 'returns').filter(pk=pk).first()
+        if order is None:
+            return Response({'detail': 'Order not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if not user.is_staff and order.user_id != user.id:
+            return Response({'detail': 'Not allowed.'}, status=status.HTTP_403_FORBIDDEN)
+
+        items_rows = ''.join(
+            f"<tr>"
+            f"<td>{escape(it.product_name)}<br><small style='color:#64748B'>Size: {escape(it.size)} | Color: {escape(it.color)}</small></td>"
+            f"<td style='text-align:center'>{it.quantity}</td>"
+            f"<td style='text-align:right'>&#8377;{it.price:.2f}</td>"
+            f"<td style='text-align:right'>&#8377;{(it.price * it.quantity):.2f}</td>"
+            f"</tr>"
+            for it in order.items.all()
+        )
+        safe_order_no = escape(order.order_number)
+        created_str = order.created_at.strftime('%d %b %Y, %I:%M %p')
+        html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>StyleHub Invoice {safe_order_no}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0F172A; margin: 0; padding: 32px; background: #F8FAFC; }}
+  .card {{ max-width: 760px; margin: 0 auto; background: #fff; border: 1px solid #E2E8F0; border-radius: 14px; padding: 32px; }}
+  .header {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #F1F5F9; padding-bottom: 18px; margin-bottom: 20px; }}
+  .brand {{ font-size: 24px; font-weight: 800; color: #E11D48; }}
+  .meta {{ text-align: right; font-size: 13px; color: #475569; }}
+  .grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 24px; font-size: 13px; }}
+  table {{ width: 100%; border-collapse: collapse; margin-bottom: 20px; font-size: 13px; }}
+  th {{ background: #F8FAFC; text-align: left; padding: 10px 12px; border-bottom: 1px solid #E2E8F0; color: #475569; }}
+  td {{ padding: 12px; border-bottom: 1px solid #F1F5F9; }}
+  .totals {{ max-width: 300px; margin-left: auto; font-size: 13px; }}
+  .totals div {{ display: flex; justify-content: space-between; padding: 5px 0; }}
+  .grand {{ font-size: 16px; font-weight: 800; border-top: 2px solid #E2E8F0; padding-top: 10px; margin-top: 6px; color: #E11D48; }}
+  .print-btn {{ background: #E11D48; color: #fff; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; cursor: pointer; margin-top: 16px; }}
+  @media print {{ .print-btn {{ display: none; }} body {{ background: #fff; padding: 0; }} .card {{ border: none; }} }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <div>
+        <div class="brand">StyleHub</div>
+        <div style="font-size:12px;color:#64748B;">Tax Invoice / Order Receipt</div>
+      </div>
+      <div class="meta">
+        <div><strong>Order:</strong> {safe_order_no}</div>
+        <div><strong>Date:</strong> {escape(created_str)}</div>
+        <div><strong>Status:</strong> {escape(order.order_status)}</div>
+      </div>
+    </div>
+    <div class="grid">
+      <div>
+        <div style="font-weight:700;margin-bottom:4px;">Billed &amp; Shipped To</div>
+        <div>{escape(order.customer_name)}</div>
+        <div>{escape(order.delivery_address)}</div>
+        <div>Phone: {escape(order.phone)}</div>
+      </div>
+      <div>
+        <div style="font-weight:700;margin-bottom:4px;">Payment Details</div>
+        <div>Method: {escape(order.payment_method)}</div>
+        <div>Payment Status: <strong>{escape(order.payment_status)}</strong></div>
+        <div>Tracking: {escape(order.tracking_number)}</div>
+      </div>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Item</th><th style="text-align:center">Qty</th><th style="text-align:right">Price</th><th style="text-align:right">Total</th></tr>
+      </thead>
+      <tbody>{items_rows}</tbody>
+    </table>
+    <div class="totals">
+      <div><span>Item Total</span><span>&#8377;{order.item_total:.2f}</span></div>
+      <div><span>Discount</span><span>-&#8377;{order.discount_amount:.2f}</span></div>
+      <div><span>Delivery Charges</span><span>&#8377;{order.delivery_charges:.2f}</span></div>
+      <div class="grand"><span>Grand Total</span><span>&#8377;{order.total_amount:.2f}</span></div>
+    </div>
+    <button class="print-btn" onclick="window.print()">Print / Save as PDF</button>
+  </div>
+</body>
+</html>"""
+        response = HttpResponse(html, content_type='text/html; charset=utf-8')
+        if request.query_params.get('download') == '1':
+            clean_num = order.order_number.replace('#', '')
+            response['Content-Disposition'] = f'attachment; filename="StyleHub-Invoice-{clean_num}.html"'
+        return response
+
 
 class ReturnRequestViewSet(viewsets.ModelViewSet):
     serializer_class = ReturnRequestSerializer
