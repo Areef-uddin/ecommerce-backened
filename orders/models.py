@@ -171,6 +171,7 @@ class ReturnRequest(models.Model):
     refund_method = models.CharField(max_length=50, blank=True, default='Original Payment Method')
     refund_account_details = models.CharField(max_length=255, blank=True, default='')
     pickup_type = models.CharField(max_length=20, default='Pickup')  # Pickup or Drop
+    pickup_address = models.TextField(blank=True, default='')
     pickup_date = models.CharField(max_length=50, blank=True, default='')
     pickup_time_slot = models.CharField(max_length=50, blank=True, default='')
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='Initiated')

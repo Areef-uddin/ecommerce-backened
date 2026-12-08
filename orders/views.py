@@ -630,6 +630,8 @@ class OrderViewSet(viewsets.ModelViewSet):
             return Response({'detail': 'Not allowed.'}, status=status.HTTP_403_FORBIDDEN)
         if order.order_status in ['Delivered', 'Cancelled']:
             return Response({'detail': f'Cannot cancel an order with status {order.order_status}.'}, status=status.HTTP_400_BAD_REQUEST)
+        if order.payment_status in ['Refunded', 'Partially Refunded', 'Refund Pending'] or order.returns.exclude(status__in=['Rejected', 'Cancelled']).exists():
+            return Response({'detail': 'Orders with active or completed returns/refunds cannot be cancelled.'}, status=status.HTTP_400_BAD_REQUEST)
 
         was_paid = (order.payment_status == 'Paid')
         order.order_status = 'Cancelled'
@@ -827,6 +829,7 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
         refund_method = str(request.data.get('refund_method', 'Original Payment Method') or 'Original Payment Method').strip()[:50]
         refund_account_details = str(request.data.get('refund_account_details', '') or '').strip()[:255]
         pickup_type = request.data.get('pickup_type', 'Pickup')
+        pickup_address = str(request.data.get('pickup_address', '') or '').strip()[:500]
         pickup_date = str(request.data.get('pickup_date', '') or '').strip()[:50]
         pickup_time_slot = str(request.data.get('pickup_time_slot', '') or '').strip()[:50]
         if pickup_type not in ['Pickup', 'Drop at Store', 'Drop']:
@@ -878,6 +881,7 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
             refund_method=refund_method,
             refund_account_details=refund_account_details,
             pickup_type=pickup_type,
+            pickup_address=pickup_address or order.delivery_address,
             pickup_date=pickup_date,
             pickup_time_slot=pickup_time_slot,
             status='Initiated',
