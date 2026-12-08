@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import User, Address
+from .models import User, Address, WalletTransaction
 
 class UserSerializer(serializers.ModelSerializer):
     full_name = serializers.ReadOnlyField()
@@ -7,8 +7,8 @@ class UserSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ('id', 'email', 'phone', 'first_name', 'last_name', 'full_name', 'avatar', 'is_staff', 'date_joined', 'referral_code')
-        read_only_fields = ('id', 'is_staff', 'date_joined')
+        fields = ('id', 'email', 'phone', 'first_name', 'last_name', 'full_name', 'avatar', 'wallet_balance', 'is_staff', 'date_joined', 'referral_code')
+        read_only_fields = ('id', 'wallet_balance', 'is_staff', 'date_joined')
 
     def get_referral_code(self, obj):
         try:
@@ -65,3 +65,10 @@ class AddressSerializer(serializers.ModelSerializer):
         model = Address
         fields = ('id', 'full_name', 'phone', 'address_line', 'city', 'state', 'postal_code', 'address_type', 'is_default', 'created_at')
         read_only_fields = ('id', 'created_at')
+
+
+class WalletTransactionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = WalletTransaction
+        fields = ('id', 'transaction_type', 'amount', 'balance_after', 'description', 'created_at')
+        read_only_fields = fields

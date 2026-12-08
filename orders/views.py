@@ -251,7 +251,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             address_type = request.data.get('address_type', 'Home')
 
         payment_method = request.data.get('payment_method', 'UPI')
-        if payment_method not in ['Cash on Delivery', 'COD']:
+        if payment_method not in ['Cash on Delivery', 'COD', 'Wallet']:
             return Response(
                 {'detail': 'Online orders must be completed through verified Razorpay checkout.'},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -271,6 +271,17 @@ class OrderViewSet(viewsets.ModelViewSet):
         delivery_charges = Decimal('0.00')
         total_amount = max(Decimal('0.00'), item_total - discount_amount + delivery_charges)
 
+        if payment_method == 'Wallet':
+            from accounts.models import User as AccountUser, WalletTransaction
+            locked_user = AccountUser.objects.select_for_update().get(pk=user.pk)
+            if locked_user.wallet_balance < total_amount:
+                return Response(
+                    {'detail': f'Insufficient StyleHub Wallet balance (₹{locked_user.wallet_balance:.2f}). Need ₹{total_amount:.2f}.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            locked_user.wallet_balance = (locked_user.wallet_balance - total_amount).quantize(Decimal('0.01'))
+            locked_user.save(update_fields=['wallet_balance'])
+
         order = Order.objects.create(
             user=user,
             customer_name=customer_name,
@@ -286,6 +297,15 @@ class OrderViewSet(viewsets.ModelViewSet):
             total_amount=total_amount,
             estimated_delivery=calculate_estimated_delivery()
         )
+        if payment_method == 'Wallet':
+            WalletTransaction.objects.create(
+                user=locked_user,
+                transaction_type='debit',
+                amount=total_amount,
+                balance_after=locked_user.wallet_balance,
+                description=f'Order {order.order_number} payment',
+                created_by=locked_user,
+            )
 
         # Create Order Items
         for ci in cart_items:
@@ -638,8 +658,22 @@ class OrderViewSet(viewsets.ModelViewSet):
 
         if was_paid:
             order.payment_status = 'Refund Pending'
+            if order.payment_method == 'Wallet':
+                from accounts.models import User as AccountUser, WalletTransaction
+                locked_user = AccountUser.objects.select_for_update().get(pk=order.user_id)
+                locked_user.wallet_balance = (locked_user.wallet_balance + order.total_amount).quantize(Decimal('0.01'))
+                locked_user.save(update_fields=['wallet_balance'])
+                WalletTransaction.objects.create(
+                    user=locked_user,
+                    transaction_type='credit',
+                    amount=order.total_amount,
+                    balance_after=locked_user.wallet_balance,
+                    description=f'Refund for cancelled order {order.order_number}',
+                    created_by=request.user,
+                )
+                order.payment_status = 'Refunded'
             # Attempt Razorpay refund if live reference available
-            if order.payment_method == 'Razorpay' and order.payment_reference and getattr(settings, 'RAZORPAY_KEY_ID', None) and getattr(settings, 'RAZORPAY_KEY_SECRET', None):
+            elif order.payment_method == 'Razorpay' and order.payment_reference and getattr(settings, 'RAZORPAY_KEY_ID', None) and getattr(settings, 'RAZORPAY_KEY_SECRET', None):
                 try:
                     client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
                     refund = client.payment.refund(order.payment_reference, {
@@ -654,6 +688,31 @@ class OrderViewSet(viewsets.ModelViewSet):
             order.payment_status = 'Cancelled'
 
         order.save()
+
+        # Sync ShipmentTracking & Milestone with cancellation location
+        try:
+            if hasattr(order, 'shipment') and order.shipment:
+                shipment = order.shipment
+                last_loc = shipment.current_location or 'Bengaluru Fulfillment Center'
+                cancel_loc = f'Cancelled ({last_loc})'
+                shipment.current_status = 'Cancelled'
+                shipment.current_location = cancel_loc
+                shipment.save(update_fields=['current_status', 'current_location', 'updated_at'])
+                from .models import TrackingMilestone
+                TrackingMilestone.objects.update_or_create(
+                    shipment=shipment,
+                    status_step='Cancelled',
+                    defaults={
+                        'title': 'Order Cancelled',
+                        'description': f'Order was cancelled at {last_loc}.',
+                        'location': cancel_loc,
+                        'timestamp': timezone.now(),
+                        'is_completed': True,
+                        'order_index': 99,
+                    },
+                )
+        except Exception:
+            pass
 
         # Add OrderTimeline event
         try:
@@ -688,6 +747,59 @@ class OrderViewSet(viewsets.ModelViewSet):
             ReferralService.handle_order_cancellation(order)
         except Exception as ref_err:
             print(f"[Referral Cancellation Revert Error]: {ref_err}")
+
+        return Response(self.get_serializer(order).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'])
+    @transaction.atomic
+    def reschedule(self, request, pk=None):
+        """
+        Reschedule delivery date & time slot for an active order.
+        """
+        order = self.get_object()
+        if not request.user.is_staff and order.user != request.user:
+            return Response({'detail': 'Not allowed.'}, status=status.HTTP_403_FORBIDDEN)
+        if order.order_status in ['Delivered', 'Cancelled']:
+            return Response(
+                {'detail': f'Cannot reschedule an order with status {order.order_status}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if order.returns.exclude(status__in=['Rejected', 'Cancelled']).exists():
+            return Response(
+                {'detail': 'Orders with active returns cannot be rescheduled.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        delivery_date = str(request.data.get('delivery_date', '') or '').strip()
+        time_slot = str(request.data.get('time_slot', '') or '').strip()
+        if not delivery_date or not time_slot:
+            return Response(
+                {'detail': 'Choose both a delivery date and time slot.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        new_est = f"{delivery_date} ({time_slot})"[:100]
+        order.estimated_delivery = new_est
+        order.save(update_fields=['estimated_delivery', 'updated_at'])
+
+        try:
+            if hasattr(order, 'shipment') and order.shipment:
+                order.shipment.estimated_delivery = new_est
+                order.shipment.save(update_fields=['estimated_delivery', 'updated_at'])
+        except Exception:
+            pass
+
+        try:
+            from common.models import Notification
+            Notification.objects.create(
+                user=order.user,
+                title='Delivery Rescheduled',
+                message=f'Order {order.order_number} delivery rescheduled to {new_est}.',
+                category='orders',
+                icon='calendar',
+            )
+        except Exception:
+            pass
 
         return Response(self.get_serializer(order).data, status=status.HTTP_200_OK)
 
@@ -809,11 +921,11 @@ class OrderViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'], permission_classes=[permissions.AllowAny])
     def invoice(self, request, pk=None):
         """
-        Generate a downloadable/printable HTML invoice for an order.
+        Generate a downloadable PDF invoice for an order.
         Supports Bearer auth or ?token=<jwt> for direct browser downloads.
         """
+        import io
         from django.http import HttpResponse
-        from django.utils.html import escape
         from rest_framework_simplejwt.authentication import JWTAuthentication
 
         user = request.user if getattr(request.user, 'is_authenticated', False) else None
@@ -835,86 +947,125 @@ class OrderViewSet(viewsets.ModelViewSet):
         if not user.is_staff and order.user_id != user.id:
             return Response({'detail': 'Not allowed.'}, status=status.HTTP_403_FORBIDDEN)
 
-        items_rows = ''.join(
-            f"<tr>"
-            f"<td>{escape(it.product_name)}<br><small style='color:#64748B'>Size: {escape(it.size)} | Color: {escape(it.color)}</small></td>"
-            f"<td style='text-align:center'>{it.quantity}</td>"
-            f"<td style='text-align:right'>&#8377;{it.price:.2f}</td>"
-            f"<td style='text-align:right'>&#8377;{(it.price * it.quantity):.2f}</td>"
-            f"</tr>"
-            for it in order.items.all()
-        )
-        safe_order_no = escape(order.order_number)
         created_str = order.created_at.strftime('%d %b %Y, %I:%M %p')
-        html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>StyleHub Invoice {safe_order_no}</title>
-<style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0F172A; margin: 0; padding: 32px; background: #F8FAFC; }}
-  .card {{ max-width: 760px; margin: 0 auto; background: #fff; border: 1px solid #E2E8F0; border-radius: 14px; padding: 32px; }}
-  .header {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #F1F5F9; padding-bottom: 18px; margin-bottom: 20px; }}
-  .brand {{ font-size: 24px; font-weight: 800; color: #E11D48; }}
-  .meta {{ text-align: right; font-size: 13px; color: #475569; }}
-  .grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 24px; font-size: 13px; }}
-  table {{ width: 100%; border-collapse: collapse; margin-bottom: 20px; font-size: 13px; }}
-  th {{ background: #F8FAFC; text-align: left; padding: 10px 12px; border-bottom: 1px solid #E2E8F0; color: #475569; }}
-  td {{ padding: 12px; border-bottom: 1px solid #F1F5F9; }}
-  .totals {{ max-width: 300px; margin-left: auto; font-size: 13px; }}
-  .totals div {{ display: flex; justify-content: space-between; padding: 5px 0; }}
-  .grand {{ font-size: 16px; font-weight: 800; border-top: 2px solid #E2E8F0; padding-top: 10px; margin-top: 6px; color: #E11D48; }}
-  .print-btn {{ background: #E11D48; color: #fff; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; cursor: pointer; margin-top: 16px; }}
-  @media print {{ .print-btn {{ display: none; }} body {{ background: #fff; padding: 0; }} .card {{ border: none; }} }}
-</style>
-</head>
-<body>
-  <div class="card">
-    <div class="header">
-      <div>
-        <div class="brand">StyleHub</div>
-        <div style="font-size:12px;color:#64748B;">Tax Invoice / Order Receipt</div>
-      </div>
-      <div class="meta">
-        <div><strong>Order:</strong> {safe_order_no}</div>
-        <div><strong>Date:</strong> {escape(created_str)}</div>
-        <div><strong>Status:</strong> {escape(order.order_status)}</div>
-      </div>
-    </div>
-    <div class="grid">
-      <div>
-        <div style="font-weight:700;margin-bottom:4px;">Billed &amp; Shipped To</div>
-        <div>{escape(order.customer_name)}</div>
-        <div>{escape(order.delivery_address)}</div>
-        <div>Phone: {escape(order.phone)}</div>
-      </div>
-      <div>
-        <div style="font-weight:700;margin-bottom:4px;">Payment Details</div>
-        <div>Method: {escape(order.payment_method)}</div>
-        <div>Payment Status: <strong>{escape(order.payment_status)}</strong></div>
-        <div>Tracking: {escape(order.tracking_number)}</div>
-      </div>
-    </div>
-    <table>
-      <thead>
-        <tr><th>Item</th><th style="text-align:center">Qty</th><th style="text-align:right">Price</th><th style="text-align:right">Total</th></tr>
-      </thead>
-      <tbody>{items_rows}</tbody>
-    </table>
-    <div class="totals">
-      <div><span>Item Total</span><span>&#8377;{order.item_total:.2f}</span></div>
-      <div><span>Discount</span><span>-&#8377;{order.discount_amount:.2f}</span></div>
-      <div><span>Delivery Charges</span><span>&#8377;{order.delivery_charges:.2f}</span></div>
-      <div class="grand"><span>Grand Total</span><span>&#8377;{order.total_amount:.2f}</span></div>
-    </div>
-    <button class="print-btn" onclick="window.print()">Print / Save as PDF</button>
-  </div>
-</body>
-</html>"""
-        response = HttpResponse(html, content_type='text/html; charset=utf-8')
-        if request.query_params.get('download') == '1':
-            clean_num = order.order_number.replace('#', '')
-            response['Content-Disposition'] = f'attachment; filename="StyleHub-Invoice-{clean_num}.html"'
+        buf = io.BytesIO()
+        try:
+            from reportlab.lib import colors
+            from reportlab.lib.pagesizes import A4
+            from reportlab.pdfgen import canvas
+
+            c = canvas.Canvas(buf, pagesize=A4)
+            width, height = A4
+            y = height - 50
+
+            c.setFont('Helvetica-Bold', 22)
+            c.setFillColor(colors.HexColor('#E11D48'))
+            c.drawString(45, y, 'StyleHub')
+            c.setFont('Helvetica', 10)
+            c.setFillColor(colors.HexColor('#64748B'))
+            c.drawString(45, y - 16, 'Tax Invoice / Order Receipt')
+
+            c.setFillColor(colors.HexColor('#0F172A'))
+            c.setFont('Helvetica-Bold', 11)
+            c.drawRightString(width - 45, y, f'Order: {order.order_number}')
+            c.setFont('Helvetica', 9)
+            c.drawRightString(width - 45, y - 14, f'Date: {created_str}')
+            c.drawRightString(width - 45, y - 28, f'Status: {order.order_status}')
+
+            y -= 48
+            c.setStrokeColor(colors.HexColor('#E2E8F0'))
+            c.line(45, y, width - 45, y)
+            y -= 22
+
+            c.setFont('Helvetica-Bold', 10)
+            c.drawString(45, y, 'Billed & Shipped To:')
+            c.drawString(width / 2 + 10, y, 'Payment Details:')
+            c.setFont('Helvetica', 9)
+            y -= 15
+            c.drawString(45, y, order.customer_name[:48])
+            c.drawString(width / 2 + 10, y, f'Method: {order.payment_method}')
+            y -= 14
+            c.drawString(45, y, order.delivery_address[:55])
+            c.drawString(width / 2 + 10, y, f'Payment Status: {order.payment_status}')
+            y -= 14
+            c.drawString(45, y, f'Phone: {order.phone}')
+            c.drawString(width / 2 + 10, y, f'Tracking: {order.tracking_number}')
+
+            y -= 30
+            c.setFillColor(colors.HexColor('#F8FAFC'))
+            c.rect(45, y - 6, width - 90, 22, fill=1, stroke=0)
+            c.setFillColor(colors.HexColor('#475569'))
+            c.setFont('Helvetica-Bold', 9)
+            c.drawString(52, y + 2, 'Item')
+            c.drawCentredString(width - 195, y + 2, 'Qty')
+            c.drawRightString(width - 125, y + 2, 'Price')
+            c.drawRightString(width - 52, y + 2, 'Total')
+            y -= 22
+
+            c.setFillColor(colors.HexColor('#0F172A'))
+            for it in order.items.all():
+                if y < 110:
+                    c.showPage()
+                    y = height - 50
+                c.setFont('Helvetica-Bold', 9)
+                c.drawString(52, y, it.product_name[:48])
+                c.setFont('Helvetica', 9)
+                c.drawCentredString(width - 195, y, str(it.quantity))
+                c.drawRightString(width - 125, y, f'Rs.{it.price:.2f}')
+                c.drawRightString(width - 52, y, f'Rs.{(it.price * it.quantity):.2f}')
+                y -= 13
+                c.setFillColor(colors.HexColor('#64748B'))
+                c.setFont('Helvetica', 8)
+                c.drawString(52, y, f'Size: {it.size} | Color: {it.color}')
+                c.setFillColor(colors.HexColor('#0F172A'))
+                y -= 16
+                c.setStrokeColor(colors.HexColor('#F1F5F9'))
+                c.line(45, y + 6, width - 45, y + 6)
+
+            y -= 12
+            c.setFont('Helvetica', 9)
+            c.drawRightString(width - 140, y, 'Item Total:')
+            c.drawRightString(width - 52, y, f'Rs.{order.item_total:.2f}')
+            y -= 15
+            c.drawRightString(width - 140, y, 'Discount:')
+            c.drawRightString(width - 52, y, f'-Rs.{order.discount_amount:.2f}')
+            y -= 15
+            c.drawRightString(width - 140, y, 'Delivery Charges:')
+            c.drawRightString(width - 52, y, f'Rs.{order.delivery_charges:.2f}')
+            y -= 18
+            c.setFont('Helvetica-Bold', 11)
+            c.setFillColor(colors.HexColor('#E11D48'))
+            c.drawRightString(width - 140, y, 'Grand Total:')
+            c.drawRightString(width - 52, y, f'Rs.{order.total_amount:.2f}')
+
+            c.save()
+        except ImportError:
+            from PIL import Image, ImageDraw
+            img = Image.new('RGB', (1240, 1754), 'white')
+            draw = ImageDraw.Draw(img)
+            y = 70
+            draw.text((60, y), f'StyleHub Invoice - {order.order_number}', fill=(225, 29, 72))
+            y += 40
+            draw.text((60, y), f'Date: {created_str} | Status: {order.order_status}', fill=(15, 23, 42))
+            y += 35
+            draw.text((60, y), f'Customer: {order.customer_name} | Phone: {order.phone}', fill=(15, 23, 42))
+            y += 30
+            draw.text((60, y), f'Address: {order.delivery_address}', fill=(71, 85, 105))
+            y += 35
+            draw.text((60, y), f'Payment: {order.payment_method} ({order.payment_status})', fill=(15, 23, 42))
+            y += 45
+            for it in order.items.all():
+                draw.text((60, y), f'- {it.product_name} x{it.quantity} ({it.size}/{it.color}): Rs.{(it.price * it.quantity):.2f}', fill=(15, 23, 42))
+                y += 30
+            y += 20
+            draw.text((60, y), f'Grand Total: Rs.{order.total_amount:.2f}', fill=(225, 29, 72))
+            img.save(buf, format='PDF')
+
+        pdf_bytes = buf.getvalue()
+        clean_num = order.order_number.replace('#', '')
+        response = HttpResponse(pdf_bytes, content_type='application/pdf')
+        disposition = 'attachment' if request.query_params.get('download') == '1' else 'inline'
+        response['Content-Disposition'] = f'{disposition}; filename="StyleHub-Invoice-{clean_num}.pdf"'
         return response
 
 
@@ -1066,6 +1217,22 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
             except Exception as e:
                 print(f"[Razorpay Refund Error]: {e}")
                 return Response({'detail': 'Razorpay could not verify or process the refund. The request remains open.'}, status=status.HTTP_502_BAD_GATEWAY)
+        elif new_status == 'Refund Processed' and order.payment_method == 'Wallet':
+            if return_request.status != 'Pickup Received':
+                return Response({'detail': 'Confirm receipt of the returned item before confirming the refund.'}, status=status.HTTP_400_BAD_REQUEST)
+            from accounts.models import User as AccountUser, WalletTransaction
+            locked_user = AccountUser.objects.select_for_update().get(pk=order.user_id)
+            locked_user.wallet_balance = (locked_user.wallet_balance + return_request.refund_amount).quantize(Decimal('0.01'))
+            locked_user.save(update_fields=['wallet_balance'])
+            WalletTransaction.objects.create(
+                user=locked_user,
+                transaction_type='credit',
+                amount=return_request.refund_amount,
+                balance_after=locked_user.wallet_balance,
+                description=f'Refund for return #RR{return_request.id} ({order.order_number})',
+                created_by=request.user,
+            )
+            return_request.gateway_refund_id = f'WALLET-RR{return_request.id}'
         elif new_status == 'Refund Processed':
             if return_request.status != 'Pickup Received':
                 return Response({'detail': 'Confirm receipt of the returned item before confirming the refund.'}, status=status.HTTP_400_BAD_REQUEST)

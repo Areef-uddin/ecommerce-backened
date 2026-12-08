@@ -130,10 +130,114 @@ def admin_customers_view(request):
             'full_name': c.full_name,
             'avatar': c.avatar or 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=400',
             'orders_count': orders_count,
+            'wallet_balance': str(c.wallet_balance),
             'joined': c.date_joined.strftime('%d %b %Y'),
             'status': 'Active' if c.is_active else 'Disabled'
         })
     return Response(data)
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def wallet_view(request):
+    from .models import WalletTransaction
+    from .serializers import WalletTransactionSerializer
+    txs = WalletTransaction.objects.filter(user=request.user)[:30]
+    return Response({
+        'wallet_balance': str(request.user.wallet_balance),
+        'transactions': WalletTransactionSerializer(txs, many=True).data,
+    })
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def wallet_topup_view(request):
+    from decimal import Decimal, InvalidOperation
+    from django.db import transaction
+    from .models import WalletTransaction
+    from .serializers import WalletTransactionSerializer
+    try:
+        amount = Decimal(str(request.data.get('amount', '0')))
+    except (InvalidOperation, ValueError):
+        return Response({'detail': 'Enter a valid amount.'}, status=status.HTTP_400_BAD_REQUEST)
+    if amount <= 0 or amount > Decimal('100000'):
+        return Response({'detail': 'Amount must be between ₹1 and ₹1,00,000.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        user = User.objects.select_for_update().get(pk=request.user.pk)
+        user.wallet_balance = (user.wallet_balance + amount).quantize(Decimal('0.01'))
+        user.save(update_fields=['wallet_balance'])
+        WalletTransaction.objects.create(
+            user=user,
+            transaction_type='credit',
+            amount=amount.quantize(Decimal('0.01')),
+            balance_after=user.wallet_balance,
+            description=str(request.data.get('note', '') or 'Wallet Top-up').strip()[:255],
+            created_by=user,
+        )
+    txs = WalletTransaction.objects.filter(user=user)[:30]
+    return Response({
+        'wallet_balance': str(user.wallet_balance),
+        'transactions': WalletTransactionSerializer(txs, many=True).data,
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAdminUser])
+def admin_customer_wallet_view(request, pk):
+    from decimal import Decimal, InvalidOperation
+    from django.db import transaction
+    from .models import WalletTransaction
+    action = str(request.data.get('action', '')).strip().lower()
+    note = str(request.data.get('note', '') or '').strip()[:255]
+    if action not in ['credit', 'debit']:
+        return Response({'detail': "Choose action 'credit' or 'debit'."}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        amount = Decimal(str(request.data.get('amount', '0')))
+    except (InvalidOperation, ValueError):
+        return Response({'detail': 'Enter a valid amount.'}, status=status.HTTP_400_BAD_REQUEST)
+    if amount <= 0:
+        return Response({'detail': 'Amount must be greater than 0.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        customer = User.objects.select_for_update().filter(pk=pk, is_staff=False).first()
+        if not customer:
+            return Response({'detail': 'Customer not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if action == 'debit' and customer.wallet_balance < amount:
+            return Response(
+                {'detail': f'Insufficient balance (₹{customer.wallet_balance}). Cannot debit ₹{amount}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        new_balance = (
+            customer.wallet_balance + amount if action == 'credit' else customer.wallet_balance - amount
+        ).quantize(Decimal('0.01'))
+        customer.wallet_balance = new_balance
+        customer.save(update_fields=['wallet_balance'])
+        WalletTransaction.objects.create(
+            user=customer,
+            transaction_type=action,
+            amount=amount.quantize(Decimal('0.01')),
+            balance_after=new_balance,
+            description=note or (f'Admin {action} by {request.user.email}'),
+            created_by=request.user,
+        )
+        try:
+            from common.models import Notification
+            Notification.objects.create(
+                user=customer,
+                title=f'Wallet {"Credited" if action == "credit" else "Debited"}',
+                message=f'₹{amount:.2f} {"added to" if action == "credit" else "debited from"} your StyleHub Wallet. Balance: ₹{new_balance:.2f}',
+                category='orders',
+                icon='wallet',
+            )
+        except Exception:
+            pass
+
+    return Response({
+        'id': customer.id,
+        'wallet_balance': str(customer.wallet_balance),
+        'message': f'Wallet {action}ed by ₹{amount:.2f}',
+    }, status=status.HTTP_200_OK)
 
 from .twilio_verify import send_twilio_verification, check_twilio_verification, format_e164
 

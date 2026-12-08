@@ -555,5 +555,56 @@ class CourierTrackingSystemTestCase(TestCase):
         token = str(AccessToken.for_user(self.customer1))
         res = self.client.get(f'/api/orders/orders/{self.order1.id}/invoice/?token={token}&download=1')
         self.assertEqual(res.status_code, status.HTTP_200_OK)
-        self.assertIn('attachment;', res['Content-Disposition'])
-        self.assertIn(self.order1.order_number, res.content.decode('utf-8'))
+        self.assertEqual(res['Content-Type'], 'application/pdf')
+        self.assertIn('.pdf', res['Content-Disposition'])
+        self.assertTrue(res.content.startswith(b'%PDF'))
+
+    def test_wallet_admin_credit_debit_checkout_and_reschedule(self):
+        from decimal import Decimal
+        category = Category.objects.create(name='Wallet Cat', slug='wallet-cat')
+        product = Product.objects.create(
+            name='Wallet Dress', slug='wallet-dress', category=category,
+            description='Wallet test', price=500,
+        )
+        CartItem.objects.create(user=self.customer1, product=product, quantity=1)
+
+        # Admin credits 700, debits 100 -> balance 600
+        self.client.force_authenticate(user=self.admin_user)
+        c_res = self.client.post(
+            f'/api/auth/admin/customers/{self.customer1.id}/wallet/',
+            {'action': 'credit', 'amount': 700, 'note': 'Promo'},
+            format='json',
+        )
+        self.assertEqual(c_res.status_code, status.HTTP_200_OK)
+        d_res = self.client.post(
+            f'/api/auth/admin/customers/{self.customer1.id}/wallet/',
+            {'action': 'debit', 'amount': 100, 'note': 'Adjust'},
+            format='json',
+        )
+        self.assertEqual(d_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(Decimal(d_res.data['wallet_balance']), Decimal('600.00'))
+
+        # Customer places Wallet order for 500 -> balance becomes 100
+        self.client.force_authenticate(user=self.customer1)
+        order_res = self.client.post('/api/orders/orders/', {'payment_method': 'Wallet'}, format='json')
+        self.assertEqual(order_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(order_res.data['payment_status'], 'Paid')
+        self.customer1.refresh_from_db()
+        self.assertEqual(self.customer1.wallet_balance, Decimal('100.00'))
+
+        # Reschedule delivery
+        resched = self.client.post(
+            f"/api/orders/orders/{order_res.data['id']}/reschedule/",
+            {'delivery_date': 'Fri, 12 Dec', 'time_slot': '10:00 AM - 1:00 PM'},
+            format='json',
+        )
+        self.assertEqual(resched.status_code, status.HTTP_200_OK)
+        self.assertIn('Fri, 12 Dec', resched.data['estimated_delivery'])
+
+        # Cancel order -> refunds 500 back to wallet (balance 600) & marks shipment Cancelled
+        cancel_res = self.client.post(f"/api/orders/orders/{order_res.data['id']}/cancel/")
+        self.assertEqual(cancel_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(cancel_res.data['payment_status'], 'Refunded')
+        self.assertTrue(cancel_res.data['shipment']['current_location'].startswith('Cancelled'))
+        self.customer1.refresh_from_db()
+        self.assertEqual(self.customer1.wallet_balance, Decimal('600.00'))
