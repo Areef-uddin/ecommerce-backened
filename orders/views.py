@@ -1190,7 +1190,26 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
             order.payment_method == 'Razorpay'
             or (bool(order.payment_reference) and str(order.payment_reference).startswith('pay_'))
         )
-        if new_status == 'Refund Processed' and is_razorpay_order:
+        if new_status == 'Refund Processed' and (
+            return_request.resolution_type == 'Store Credit'
+            or return_request.refund_method == 'Store Credit'
+        ):
+            if return_request.status != 'Pickup Received':
+                return Response({'detail': 'Confirm receipt of the returned item before issuing store credit.'}, status=status.HTTP_400_BAD_REQUEST)
+            from accounts.models import User as AccountUser, WalletTransaction
+            locked_user = AccountUser.objects.select_for_update().get(pk=order.user_id)
+            locked_user.wallet_balance = (locked_user.wallet_balance + return_request.refund_amount).quantize(Decimal('0.01'))
+            locked_user.save(update_fields=['wallet_balance'])
+            WalletTransaction.objects.create(
+                user=locked_user,
+                transaction_type='credit',
+                amount=return_request.refund_amount,
+                balance_after=locked_user.wallet_balance,
+                description=f'Store credit refund for return #RR{return_request.id} ({order.order_number})',
+                created_by=request.user,
+            )
+            return_request.gateway_refund_id = f'CREDIT-RR{return_request.id}'
+        elif new_status == 'Refund Processed' and is_razorpay_order and request.data.get('manual_refund_confirmed') is not True:
             try:
                 client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
                 if return_request.status == 'Pickup Received':
@@ -1216,7 +1235,7 @@ class ReturnRequestViewSet(viewsets.ModelViewSet):
                     return Response({'detail': 'Confirm receipt of the returned item before issuing the refund.'}, status=status.HTTP_400_BAD_REQUEST)
             except Exception as e:
                 print(f"[Razorpay Refund Error]: {e}")
-                return Response({'detail': 'Razorpay could not verify or process the refund. The request remains open.'}, status=status.HTTP_502_BAD_GATEWAY)
+                return Response({'detail': f'Razorpay could not process the refund: {e}'}, status=status.HTTP_502_BAD_GATEWAY)
         elif new_status == 'Refund Processed' and order.payment_method == 'Wallet':
             if return_request.status != 'Pickup Received':
                 return Response({'detail': 'Confirm receipt of the returned item before confirming the refund.'}, status=status.HTTP_400_BAD_REQUEST)
