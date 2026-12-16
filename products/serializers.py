@@ -2,6 +2,18 @@ import re
 from rest_framework import serializers
 from .models import Category, SubCategory, Product, ProductImage, ProductColor, ProductSize, SizeGuide, Wishlist
 
+def _resolve_media_url(serializer, url):
+    if url and (url.startswith('/media/') or url.startswith('media/')):
+        path = '/' + url.lstrip('/')
+        request = serializer.context.get('request')
+        if request:
+            return request.build_absolute_uri(path)
+        from django.conf import settings
+        base = getattr(settings, 'FRONTEND_URL', 'http://157.15.203.209').rstrip('/')
+        return f"{base}{path}"
+    return url
+
+
 class SubCategorySerializer(serializers.ModelSerializer):
     slug = serializers.CharField(required=False, allow_blank=True)
     image_url = serializers.CharField(required=False, allow_blank=True)
@@ -12,9 +24,7 @@ class SubCategorySerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
-        url = ret.get('image_url')
-        if url and (url.startswith('/media/') or url.startswith('media/')):
-            ret['image_url'] = f"https://ecommerce-backened-jsiy.onrender.com/{url.lstrip('/')}"
+        ret['image_url'] = _resolve_media_url(self, ret.get('image_url'))
         return ret
 
     def create(self, validated_data):
@@ -73,9 +83,7 @@ class CategorySerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
-        url = ret.get('image_url')
-        if url and (url.startswith('/media/') or url.startswith('media/')):
-            ret['image_url'] = f"https://ecommerce-backened-jsiy.onrender.com/{url.lstrip('/')}"
+        ret['image_url'] = _resolve_media_url(self, ret.get('image_url'))
         return ret
 
     def create(self, validated_data):
