@@ -54,6 +54,19 @@ class SubCategoryViewSet(viewsets.ModelViewSet):
 class ProductViewSet(viewsets.ModelViewSet):
     lookup_field = 'id'
 
+    def get_object(self):
+        lookup_value = self.kwargs.get(self.lookup_field)
+        qs = self.filter_queryset(self.get_queryset())
+        if lookup_value is not None and str(lookup_value).isdigit():
+            obj = qs.filter(id=int(lookup_value)).first()
+            if obj is not None:
+                self.check_object_permissions(self.request, obj)
+                return obj
+        from django.shortcuts import get_object_or_404
+        obj = get_object_or_404(qs, slug=lookup_value)
+        self.check_object_permissions(self.request, obj)
+        return obj
+
     def get_permissions(self):
         if self.action in ['create', 'update', 'partial_update', 'destroy']:
             return [permissions.IsAdminUser()]
