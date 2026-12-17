@@ -138,6 +138,11 @@ class ProductImageSerializer(serializers.ModelSerializer):
         model = ProductImage
         fields = ('id', 'image_url', 'is_primary')
 
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        ret['image_url'] = _resolve_media_url(self, ret.get('image_url'))
+        return ret
+
 
 class ProductColorSerializer(serializers.ModelSerializer):
     class Meta:
@@ -191,6 +196,32 @@ class ProductListSerializer(serializers.ModelSerializer):
         return obj.id in cached_ids
 
 
+def _save_product_image_if_base64(product_id, raw_url, index=0):
+    raw_url = (raw_url or '').strip()
+    if not raw_url:
+        return ''
+    if raw_url.startswith('data:image'):
+        try:
+            import base64, os, time
+            from django.conf import settings
+            header, b64_data = raw_url.split(';base64,', 1)
+            ext = '.png'
+            if 'jpeg' in header or 'jpg' in header:
+                ext = '.jpg'
+            elif 'webp' in header:
+                ext = '.webp'
+            products_dir = os.path.join(settings.MEDIA_ROOT, 'products')
+            os.makedirs(products_dir, exist_ok=True)
+            filename = f'prod_{product_id}_{int(time.time() * 1000)}_{index}{ext}'
+            filepath = os.path.join(products_dir, filename)
+            with open(filepath, 'wb') as dest:
+                dest.write(base64.b64decode(b64_data))
+            return f'{settings.MEDIA_URL}products/{filename}'
+        except Exception as e:
+            print(f"Error saving product image: {e}")
+    return raw_url
+
+
 class ProductDetailSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source='category.name', read_only=True)
     subcategory_name = serializers.CharField(source='subcategory.name', read_only=True)
@@ -237,7 +268,7 @@ class ProductCreateUpdateSerializer(serializers.ModelSerializer):
 
     def get_primary_image(self, obj):
         img = obj.images.filter(is_primary=True).first() or obj.images.first()
-        return img.image_url if img else None
+        return _resolve_media_url(self, img.image_url) if img else None
 
     def create(self, validated_data):
         image_url = validated_data.pop('image_url', None)
@@ -257,36 +288,16 @@ class ProductCreateUpdateSerializer(serializers.ModelSerializer):
 
         product = Product.objects.create(**validated_data)
 
-        # Handle primary image
-        primary_set = False
-        if image_url and image_url.strip():
-            raw_url = image_url.strip()
-            if raw_url.startswith('data:image'):
-                try:
-                    import base64, os, time
-                    from django.conf import settings
-                    header, b64_data = raw_url.split(';base64,', 1)
-                    ext = '.png'
-                    if 'jpeg' in header or 'jpg' in header:
-                        ext = '.jpg'
-                    elif 'webp' in header:
-                        ext = '.webp'
-                    products_dir = os.path.join(settings.MEDIA_ROOT, 'products')
-                    os.makedirs(products_dir, exist_ok=True)
-                    filename = f'prod_{product.id}_{int(time.time())}{ext}'
-                    filepath = os.path.join(products_dir, filename)
-                    with open(filepath, 'wb') as dest:
-                        dest.write(base64.b64decode(b64_data))
-                    raw_url = f'{settings.MEDIA_URL}products/{filename}'
-                except Exception as e:
-                    print(f"Error saving product image: {e}")
-            ProductImage.objects.create(product=product, image_url=raw_url, is_primary=True)
-            primary_set = True
+        ordered_inputs = []
+        if images:
+            ordered_inputs.extend([u for u in images if u and str(u).strip()])
+        if image_url and image_url.strip() and image_url.strip() not in ordered_inputs:
+            ordered_inputs.insert(0, image_url.strip())
 
-        for img in images:
-            if img and img.strip() and img.strip() != image_url:
-                ProductImage.objects.create(product=product, image_url=img.strip(), is_primary=(not primary_set))
-                primary_set = True
+        for idx, raw in enumerate(ordered_inputs):
+            saved_url = _save_product_image_if_base64(product.id, raw, idx)
+            if saved_url:
+                ProductImage.objects.create(product=product, image_url=saved_url, is_primary=(idx == 0))
 
         # Fallback if no image was provided
         if not product.images.exists():
@@ -324,27 +335,15 @@ class ProductCreateUpdateSerializer(serializers.ModelSerializer):
             setattr(instance, attr, value)
         instance.save()
 
-        if image_url and image_url.strip():
-            raw_url = image_url.strip()
-            if raw_url.startswith('data:image'):
-                try:
-                    import base64, os, time
-                    from django.conf import settings
-                    header, b64_data = raw_url.split(';base64,', 1)
-                    ext = '.png'
-                    if 'jpeg' in header or 'jpg' in header:
-                        ext = '.jpg'
-                    elif 'webp' in header:
-                        ext = '.webp'
-                    products_dir = os.path.join(settings.MEDIA_ROOT, 'products')
-                    os.makedirs(products_dir, exist_ok=True)
-                    filename = f'prod_{instance.id}_{int(time.time())}{ext}'
-                    filepath = os.path.join(products_dir, filename)
-                    with open(filepath, 'wb') as dest:
-                        dest.write(base64.b64decode(b64_data))
-                    raw_url = f'{settings.MEDIA_URL}products/{filename}'
-                except Exception as e:
-                    print(f"Error saving product image on update: {e}")
+        if images is not None:
+            cleaned = [u.strip() for u in images if u and str(u).strip()]
+            instance.images.all().delete()
+            for idx, raw in enumerate(cleaned):
+                saved_url = _save_product_image_if_base64(instance.id, raw, idx)
+                if saved_url:
+                    ProductImage.objects.create(product=instance, image_url=saved_url, is_primary=(idx == 0))
+        elif image_url and image_url.strip():
+            raw_url = _save_product_image_if_base64(instance.id, image_url, 0)
             primary_img = instance.images.filter(is_primary=True).first()
             if primary_img:
                 primary_img.image_url = raw_url
