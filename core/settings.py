@@ -10,14 +10,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Load environment variables from .env file if present
 load_dotenv(BASE_DIR / '.env')
 
-# SECURITY: Secret key should always come from environment in production
-SECRET_KEY = os.environ.get(
-    'SECRET_KEY',
-    'django-insecure-stylehub-super-secret-production-ready-jwt-key'
-)
+from django.core.exceptions import ImproperlyConfigured
+
+# SECURITY: Secret key must come from environment in production
+SECRET_KEY = os.environ.get('SECRET_KEY', '')
 
 # SECURITY: Set DEBUG=False in production via environment variable
-DEBUG = os.environ.get('DEBUG', 'True').lower() in ('true', '1', 't')
+DEBUG = os.environ.get('DEBUG', 'False').lower() in ('true', '1', 't')
+
+if not SECRET_KEY:
+    if DEBUG or 'test' in sys.argv:
+        SECRET_KEY = 'django-insecure-local-dev-only-key'
+    else:
+        raise ImproperlyConfigured('SECRET_KEY environment variable must be set when DEBUG=False.')
 
 # Allowed hosts parsed from comma-separated list or default to all in development
 allowed_hosts_env = os.environ.get('ALLOWED_HOSTS', '*')
@@ -79,12 +84,13 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'core.wsgi.application'
 
-# Database configuration: Native Production PostgreSQL (Local VPS Instance)
-DB_NAME = os.environ.get('DB_NAME', 'ecommerce_db')
-DB_USER = os.environ.get('DB_USER', 'ecommerce_user')
-DB_PASSWORD = os.environ.get('DB_PASSWORD', 'StyleHub_Postgres_2026!#$')
+# Database configuration: Loaded strictly from environment variables (never hardcode credentials)
+DB_NAME = os.environ.get('DB_NAME', '')
+DB_USER = os.environ.get('DB_USER', '')
+DB_PASSWORD = os.environ.get('DB_PASSWORD', '')
 DB_HOST = os.environ.get('DB_HOST', '127.0.0.1')
 DB_PORT = os.environ.get('DB_PORT', '5432')
+DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
 
 if 'test' in sys.argv:
     DATABASES = {
@@ -100,7 +106,7 @@ elif os.environ.get('USE_SQLITE', 'False').lower() in ('true', '1', 't'):
             'NAME': BASE_DIR / 'db.sqlite3',
         }
     }
-else:
+elif DB_NAME and DB_USER and DB_PASSWORD:
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
@@ -112,6 +118,14 @@ else:
             'CONN_MAX_AGE': 600,
         }
     }
+elif DATABASE_URL:
+    DATABASES = {
+        'default': dj_database_url.parse(DATABASE_URL, conn_max_age=600)
+    }
+else:
+    raise ImproperlyConfigured(
+        'Database credentials missing. Set DB_NAME, DB_USER, DB_PASSWORD (or DATABASE_URL / USE_SQLITE=True) in .env.'
+    )
 
 # High-Performance In-Memory Cache (reduces database queries for categories, banners, footer, settings)
 CACHES = {
