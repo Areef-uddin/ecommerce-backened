@@ -3,8 +3,6 @@ from rest_framework import serializers
 from .models import Category, SubCategory, Product, ProductImage, ProductColor, ProductSize, SizeGuide, Wishlist
 
 def _resolve_media_url(serializer, url):
-    if url and 'onrender.com/media/' in url:
-        url = '/media/' + url.split('/media/', 1)[1]
     if url and (url.startswith('/media/') or url.startswith('media/')):
         path = '/' + url.lstrip('/')
         request = serializer.context.get('request')
